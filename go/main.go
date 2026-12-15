@@ -37,6 +37,8 @@ func main() {
 		tree(length())
 	case "6":
 		hashes(length())
+	case "6.1":
+		benchmarkHashes()
 	case "7":
 		cache()
 	default:

@@ -25,6 +25,8 @@ int main(int argc, char **argv) try {
     tree(length());
   else if (task == "6")
     hashes(length());
+  else if (task == "6.1")
+    benchmarkHashes();
   else if (task == "7")
     cache();
   else

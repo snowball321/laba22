@@ -2,6 +2,9 @@ package main
 
 import (
 	"fmt"
+	"sort"
+	"strconv"
+	"time"
 )
 
 // Для каждого ключа доступны два блока по четыре ячейки.
@@ -97,4 +100,70 @@ func hashes(n int) {
 		check(s.remove(k) == c.remove(k))
 	}
 	check(s.count == 0 && c.count == 0)
+}
+
+type benchmarkTable interface {
+	add(string) bool
+	contains(string) bool
+}
+
+type result struct {
+	capacity, events   int
+	insertUs, searchUs float64
+}
+
+// Время всей серии операций без подготовки ключей и создания таблицы.
+func measure(keys []string, create func() benchmarkTable) result {
+	var insertion, search [11]float64
+	var r result
+	for run := range insertion {
+		table := create()
+		added, found := 0, 0
+		start := time.Now()
+		for _, k := range keys {
+			if table.add(k) {
+				added++
+			}
+		}
+		middle := time.Now()
+		for _, k := range keys {
+			if table.contains(k) {
+				found++
+			}
+		}
+		end := time.Now()
+		check(added == len(keys) && found == len(keys))
+		insertion[run] = float64(middle.Sub(start).Nanoseconds()) / 1000
+		search[run] = float64(end.Sub(middle).Nanoseconds()) / 1000
+		switch t := table.(type) {
+		case *Set:
+			r.capacity, r.events = len(t.buckets), t.collisions
+		case *Cuckoo:
+			r.capacity, r.events = len(t.cells), t.evictions
+		}
+	}
+	sort.Float64s(insertion[:])
+	sort.Float64s(search[:])
+	r.insertUs, r.searchUs = insertion[len(insertion)/2], search[len(search)/2]
+	return r
+}
+
+func (r result) print() {
+	fmt.Printf(" | %5d %8.1f %8.1f %10d", r.capacity, r.insertUs, r.searchUs, r.events)
+}
+
+func benchmarkHashes() {
+	fmt.Println("Время в мкс, медиана 11 запусков")
+	fmt.Println("      |          Метод цепочек             |       Хеширование кукушки")
+	fmt.Println("    N |   Cap  Вставка    Поиск   Коллизии |   Cap  Вставка    Поиск Вытеснения")
+	for _, n := range []int{100, 200, 300, 450, 1000, 10000} {
+		keys := make([]string, n)
+		for i := range keys {
+			keys[i] = strconv.Itoa(i + 1)
+		}
+		fmt.Printf("%5d", n)
+		measure(keys, func() benchmarkTable { return &Set{buckets: make([]*Node[string], 10)} }).print()
+		measure(keys, func() benchmarkTable { return &Cuckoo{cells: make([]*string, 40)} }).print()
+		fmt.Println()
+	}
 }
