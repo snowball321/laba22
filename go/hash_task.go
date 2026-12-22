@@ -7,32 +7,142 @@ import (
 	"time"
 )
 
-// Для каждого ключа доступны два блока по четыре ячейки.
+type Entry struct{ key, value string }
+type Chains struct {
+	buckets           []*Node[Entry]
+	count, collisions int
+}
+
+func newChains() *Chains { return &Chains{buckets: make([]*Node[Entry], 10)} }
+func (s *Chains) link(k string) **Node[Entry] {
+	p := &s.buckets[hashKey(k, 0)%uint64(len(s.buckets))]
+	for *p != nil && (*p).val.key != k {
+		p = &(*p).next
+	}
+	return p
+}
+func (s *Chains) get(k string) (string, bool) {
+	if p := *s.link(k); p != nil {
+		return p.val.value, true
+	}
+	return "", false
+}
+func (s *Chains) insert(e Entry) {
+	i := hashKey(e.key, 0) % uint64(len(s.buckets))
+	if s.buckets[i] != nil {
+		s.collisions++
+	}
+	s.buckets[i] = &Node[Entry]{e, s.buckets[i]}
+}
+func (s *Chains) put(k, v string) bool {
+	if p := *s.link(k); p != nil {
+		p.val.value = v
+		return false
+	}
+	s.insert(Entry{k, v})
+	s.count++
+	if s.count*10 >= 9*len(s.buckets) {
+		old := s.buckets
+		s.buckets = make([]*Node[Entry], 2*len(old))
+		for _, head := range old {
+			for p := head; p != nil; p = p.next {
+				s.insert(p.val)
+			}
+		}
+	}
+	return true
+}
+func (s *Chains) remove(k string) bool {
+	p := s.link(k)
+	if *p == nil {
+		return false
+	}
+	*p = (*p).next
+	s.count--
+	return true
+}
+
+// В каждой половине массива у ключа есть одна допустимая позиция.
 type Cuckoo struct {
-	cells            []*string
+	cells            []*Entry
+	seed             uint64
 	count, evictions int
 }
 
-func (c *Cuckoo) block(k string, side int) int {
-	return (2*int(hashKey(k, uint64(side))%uint64(len(c.cells)/8)) + side) * 4
+func newCuckoo() *Cuckoo { return &Cuckoo{cells: make([]*Entry, 10)} }
+func (c *Cuckoo) index(k string, side int) int {
+	half := len(c.cells) / 2
+	return side*half + int(hashKey(k, c.seed+uint64(side))%uint64(half))
 }
-func (c *Cuckoo) find(k string) int {
-	if len(c.cells) == 0 {
-		return -1
-	}
+func (c *Cuckoo) findKey(k string) int {
 	for side := 0; side < 2; side++ {
-		start := c.block(k, side)
-		for j := start; j < start+4; j++ {
-			if c.cells[j] != nil && *c.cells[j] == k {
-				return j
-			}
+		i := c.index(k, side)
+		if e := c.cells[i]; e != nil && e.key == k {
+			return i
 		}
 	}
 	return -1
 }
-func (c *Cuckoo) contains(k string) bool { return c.find(k) >= 0 }
+func (c *Cuckoo) get(k string) (string, bool) {
+	if i := c.findKey(k); i >= 0 {
+		return c.cells[i].value, true
+	}
+	return "", false
+}
+
+// При цикле возвращаем пару, которая осталась вне таблицы.
+func (c *Cuckoo) place(e *Entry) *Entry {
+	for step := 0; step < 128; step++ {
+		i := c.index(e.key, step%2)
+		c.cells[i], e = e, c.cells[i]
+		if e == nil {
+			return nil
+		}
+		c.evictions++
+	}
+	return e
+}
+func (c *Cuckoo) rebuild(size int, pending *Entry) {
+	items := []*Entry{pending}
+	for _, e := range c.cells {
+		if e != nil {
+			items = append(items, e)
+		}
+	}
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 && attempt%4 == 0 {
+			size *= 2
+		}
+		c.seed += 2
+		c.cells = make([]*Entry, size)
+		ok := true
+		for _, e := range items {
+			if c.place(e) != nil {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return
+		}
+	}
+}
+func (c *Cuckoo) put(k, v string) bool {
+	if i := c.findKey(k); i >= 0 {
+		c.cells[i].value = v
+		return false
+	}
+	e := &Entry{k, v}
+	c.count++
+	if c.count*10 >= 9*len(c.cells) {
+		c.rebuild(2*len(c.cells), e)
+	} else if pending := c.place(e); pending != nil {
+		c.rebuild(len(c.cells), pending)
+	}
+	return true
+}
 func (c *Cuckoo) remove(k string) bool {
-	i := c.find(k)
+	i := c.findKey(k)
 	if i < 0 {
 		return false
 	}
@@ -40,71 +150,42 @@ func (c *Cuckoo) remove(k string) bool {
 	c.count--
 	return true
 }
-func (c *Cuckoo) grow() {
-	old := c.cells
-	c.cells = make([]*string, len(old)*2)
-	c.count = 0
-	for _, x := range old {
-		if x != nil {
-			c.place(*x)
-		}
-	}
-}
-func (c *Cuckoo) place(k string) {
-	for step := 0; step < 128; step++ {
-		start := c.block(k, step%2)
-		for j := start; j < start+4; j++ {
-			if c.cells[j] == nil {
-				c.cells[j] = &k
-				c.count++
-				return
-			}
-		}
-		i := start + (step/2)%4
-		*c.cells[i], k = k, *c.cells[i]
-		c.evictions++
-	}
-	// После цикла повторно вставляем и вытесненный ключ.
-	c.grow()
-	c.place(k)
-}
-func (c *Cuckoo) add(k string) bool {
-	if c.contains(k) {
-		return false
-	}
-	if len(c.cells) == 0 {
-		c.cells = make([]*string, 40)
-	}
-	c.place(k)
-	if c.count*10 >= 9*len(c.cells) {
-		c.grow()
-	}
-	return true
-}
-
 func hashes(n int) {
-	s := Set{buckets: make([]*Node[string], 10)}
-	c := Cuckoo{cells: make([]*string, 40)}
-	keys := make([]string, n)
-	for i := range keys {
-		k := word()
-		keys[i] = k
-		check(s.add(k) == c.add(k))
-	}
-	for _, k := range keys {
-		check(s.contains(k) && c.contains(k))
+	s, c := newChains(), newCuckoo()
+	for i := 0; i < n; i++ {
+		op, k := word(), word()
+		switch op {
+		case "SET":
+			v := word()
+			check(s.put(k, v) == c.put(k, v))
+		case "GET":
+			v, ok := s.get(k)
+			w, found := c.get(k)
+			check(ok == found && v == w)
+			if ok {
+				fmt.Println(v)
+			} else {
+				fmt.Println("NOT_FOUND")
+			}
+		case "DEL":
+			ok := s.remove(k)
+			check(ok == c.remove(k))
+			if ok {
+				fmt.Println("OK")
+			} else {
+				fmt.Println("NOT_FOUND")
+			}
+		default:
+			check(false)
+		}
 	}
 	fmt.Println("chains", s.count, len(s.buckets), s.collisions)
 	fmt.Println("cuckoo", c.count, len(c.cells), c.evictions)
-	for _, k := range keys {
-		check(s.remove(k) == c.remove(k))
-	}
-	check(s.count == 0 && c.count == 0)
 }
 
 type benchmarkTable interface {
-	add(string) bool
-	contains(string) bool
+	put(string, string) bool
+	get(string) (string, bool)
 }
 
 type result struct {
@@ -121,13 +202,13 @@ func measure(keys []string, create func() benchmarkTable) result {
 		added, found := 0, 0
 		start := time.Now()
 		for _, k := range keys {
-			if table.add(k) {
+			if table.put(k, "value") {
 				added++
 			}
 		}
 		middle := time.Now()
 		for _, k := range keys {
-			if table.contains(k) {
+			if v, ok := table.get(k); ok && v == "value" {
 				found++
 			}
 		}
@@ -136,7 +217,7 @@ func measure(keys []string, create func() benchmarkTable) result {
 		insertion[run] = float64(middle.Sub(start).Nanoseconds()) / 1000
 		search[run] = float64(end.Sub(middle).Nanoseconds()) / 1000
 		switch t := table.(type) {
-		case *Set:
+		case *Chains:
 			r.capacity, r.events = len(t.buckets), t.collisions
 		case *Cuckoo:
 			r.capacity, r.events = len(t.cells), t.evictions
@@ -162,8 +243,8 @@ func benchmarkHashes() {
 			keys[i] = strconv.Itoa(i + 1)
 		}
 		fmt.Printf("%5d", n)
-		measure(keys, func() benchmarkTable { return &Set{buckets: make([]*Node[string], 10)} }).print()
-		measure(keys, func() benchmarkTable { return &Cuckoo{cells: make([]*string, 40)} }).print()
+		measure(keys, func() benchmarkTable { return newChains() }).print()
+		measure(keys, func() benchmarkTable { return newCuckoo() }).print()
 		fmt.Println()
 	}
 }

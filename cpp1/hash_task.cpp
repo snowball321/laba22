@@ -2,6 +2,7 @@
 #include "../h1/Set.h"
 #include "../h1/input.h"
 #include <algorithm>
+#include <forward_list>
 #include <chrono>
 #include <iomanip>
 #include <optional>
@@ -10,88 +11,162 @@
 
 using namespace std;
 
-// Два возможных блока по 4 ячейки для каждого ключа.
+struct Entry {
+  string key, value;
+};
+
+class Chains {
+  vector<forward_list<Entry>> buckets{10};
+
+  void insert(Entry item) {
+    auto &list = buckets[hashKey(item.key) % capacity()];
+    if (!list.empty()) ++collisions;
+    list.push_front(move(item));
+  }
+
+public:
+  size_t count = 0, collisions = 0;
+  size_t capacity() const { return buckets.size(); }
+
+  optional<string> get(const string &key) const {
+    for (const auto &item : buckets[hashKey(key) % capacity()])
+      if (item.key == key) return item.value;
+    return nullopt;
+  }
+
+  bool put(const string &key, const string &value) {
+    for (auto &item : buckets[hashKey(key) % capacity()])
+      if (item.key == key) {
+        item.value = value;
+        return false;
+      }
+    insert({key, value});
+    if (++count * 10 >= 9 * capacity()) {
+      vector<forward_list<Entry>> old(2 * capacity());
+      buckets.swap(old);
+      for (auto &list : old)
+        for (auto &item : list) insert(move(item));
+    }
+    return true;
+  }
+
+  bool remove(const string &key) {
+    auto &list = buckets[hashKey(key) % capacity()];
+    auto prev = list.before_begin();
+    for (auto it = list.begin(); it != list.end(); ++it) {
+      if (it->key == key) {
+        list.erase_after(prev);
+        --count;
+        return true;
+      }
+      prev = it;
+    }
+    return false;
+  }
+};
+
 class Cuckoo {
-  using Cell = std::optional<std::string>;
-  std::vector<Cell> cells;
-  size_t block(const std::string &key, size_t side) const {
-    return (2 * (hashKey(key, side) % (capacity() / 8)) + side) * 4;
+  // Две равные половины массива, ровно одна позиция в каждой.
+  vector<optional<Entry>> cells{10};
+  uint64_t seed = 0;
+
+  size_t index(const string &key, size_t side) const {
+    size_t half = capacity() / 2;
+    return side * half + hashKey(key, seed + side) % half;
   }
-  void place(std::string key) {
-    size_t side = 0;
-    for (size_t step = 0; step < 128; step++) {
-      size_t start = block(key, side);
-      for (size_t j = start; j < start + 4; j++)
-        if (!cells[j]) {
-          cells[j] = key;
-          count++;
-          return;
+
+  size_t findKey(const string &key) const {
+    for (size_t side = 0; side < 2; ++side) {
+      auto i = index(key, side);
+      if (cells[i] && cells[i]->key == key) return i;
+    }
+    return capacity();
+  }
+
+  // При превышении лимита item содержит последнюю вытесненную пару.
+  bool place(Entry &item) {
+    for (size_t step = 0; step < 128; ++step) {
+      auto &cell = cells[index(item.key, step % 2)];
+      if (!cell) {
+        cell = move(item);
+        return true;
+      }
+      swap(item, *cell);
+      ++evictions;
+    }
+    return false;
+  }
+
+  void rebuild(size_t size, optional<Entry> pending) {
+    vector<Entry> items;
+    if (pending) items.push_back(move(*pending));
+    for (auto &cell : cells)
+      if (cell) items.push_back(move(*cell));
+    for (size_t attempt = 0; ; ++attempt) {
+      if (attempt && attempt % 4 == 0) size *= 2;
+      seed += 2;
+      cells.assign(size, nullopt);
+      bool ok = true;
+      for (auto item : items)
+        if (!place(item)) {
+          ok = false;
+          break;
         }
-      std::swap(*cells[start + (step / 2) % 4], key);
-      evictions++;
-      side ^= 1;
+      if (ok) return;
     }
-    // Последний вытесненный ключ тоже нужно сохранить.
-    grow();
-    place(key);
-  }
-  void grow() {
-    auto old = std::move(cells);
-    cells.assign(old.size() * 2, std::nullopt);
-    count = 0;
-    for (auto &x : old)
-      if (x)
-        place(*x);
-  }
-  Cell *find(const std::string &key) {
-    for (size_t side = 0; side < 2; side++) {
-      auto start = block(key, side);
-      for (size_t j = start; j < start + 4; j++)
-        if (cells[j] == key)
-          return &cells[j];
-    }
-    return nullptr;
   }
 
 public:
   size_t count = 0, evictions = 0;
-  Cuckoo() : cells(40) {}
   size_t capacity() const { return cells.size(); }
-  bool contains(const std::string &key) { return find(key) != nullptr; }
-  bool add(const std::string &key) {
-    if (contains(key))
+  optional<string> get(const string &key) const {
+    auto i = findKey(key);
+    if (i == capacity()) return nullopt;
+    return cells[i]->value;
+  }
+  bool put(const string &key, const string &value) {
+    auto i = findKey(key);
+    if (i != capacity()) {
+      cells[i]->value = value;
       return false;
-    place(key);
-    if (count * 10 >= capacity() * 9)
-      grow();
+    }
+    Entry item{key, value};
+    ++count;
+    if (count * 10 >= 9 * capacity()) rebuild(2 * capacity(), item);
+    else if (!place(item)) rebuild(capacity(), item);
     return true;
   }
-  bool remove(const std::string &key) {
-    auto p = find(key);
-    if (!p)
-      return false;
-    p->reset();
-    count--;
+  bool remove(const string &key) {
+    auto i = findKey(key);
+    if (i == capacity()) return false;
+    cells[i].reset();
+    --count;
     return true;
   }
 };
 
 void hashes(int n) {
-  Set s;
+  Chains s;
   Cuckoo c;
-  vector<string> keys(n);
-  for (auto &k : keys) {
-    k = read<string>();
-    check(s.add(k) == c.add(k));
+  for (int i = 0; i < n; ++i) {
+    auto op = read<string>();
+    auto key = read<string>();
+    if (op == "SET") {
+      auto value = read<string>();
+      check(s.put(key, value) == c.put(key, value));
+    } else if (op == "GET") {
+      auto value = s.get(key);
+      check(value == c.get(key));
+      cout << value.value_or("NOT_FOUND") << '\n';
+    } else if (op == "DEL") {
+      bool removed = s.remove(key);
+      check(removed == c.remove(key));
+      cout << (removed ? "OK" : "NOT_FOUND") << '\n';
+    } else check(false);
   }
-  for (auto &k : keys)
-    check(s.contains(k) && c.contains(k));
   cout << "chains " << s.count << " " << s.capacity() << " " << s.collisions
        << "\ncuckoo " << c.count << " " << c.capacity() << " " << c.evictions
        << '\n';
-  for (auto &k : keys)
-    check(s.remove(k) == c.remove(k));
-  check(!s.count && !c.count);
 }
 
 namespace {
@@ -112,10 +187,10 @@ Result measure(const vector<string> &keys, size_t Table::*counter) {
     size_t added = 0, found = 0;
     auto start = Clock::now();
     for (const auto &k : keys)
-      added += table.add(k);
+      added += table.put(k, "value");
     auto middle = Clock::now();
     for (const auto &k : keys)
-      found += table.contains(k);
+      found += table.get(k) == "value";
     auto end = Clock::now();
     check(added == keys.size() && found == keys.size());
     insertion.push_back(Micros(middle - start).count());
@@ -147,7 +222,7 @@ void benchmarkHashes() {
     for (int i = 1; i <= n; ++i)
       keys.push_back(to_string(i));
     cout << setw(5) << n;
-    printResult(measure(keys, &Set::collisions));
+    printResult(measure(keys, &Chains::collisions));
     printResult(measure(keys, &Cuckoo::evictions));
     cout << '\n';
   }
